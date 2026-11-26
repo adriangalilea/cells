@@ -13,8 +13,8 @@
 //! write and every write not made, who joined and left. `debug` (`--verbose`, or the host's
 //! threshold) adds each file read again, what it found and how long it took.
 //!
-//! This copies tether's bridge (tether-ffi, `log.rs`) once, for a C host; a third Rust
-//! program that logs is where both become one crate beside the contract's other writers.
+//! One other Rust program holds its own copy of this bridge to a C host; a third one that logs
+//! is where the copies become one crate beside the contract's other writers.
 
 use std::ffi::{CString, c_char};
 use std::fmt::Write as _;
