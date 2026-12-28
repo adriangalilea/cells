@@ -6,7 +6,8 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
@@ -108,8 +109,14 @@ fn bun_path() -> Option<PathBuf> {
     on_path.chain([home.join(".bun/bin/bun"), "/opt/homebrew/bin/bun".into(), "/usr/local/bin/bun".into()]).find(|p| p.is_file())
 }
 
+/// How long a script may run (SPEC.md, Running): one that never ends would hold its
+/// schedule, which starts no script still running.
+const SCRIPT_LIMIT: Duration = Duration::from_secs(10 * 60);
+
 /// A `ts` script run with Bun, in a folder of its own: the lines it wrote, or why it failed.
+/// Past `SCRIPT_LIMIT` it is stopped with everything it started, and has failed.
 fn bun(name: &str, code: &str, context: &str) -> Result<Vec<String>, String> {
+    use std::os::unix::process::CommandExt as _;
     use std::process::{Command, Stdio};
     let bun = bun_path().ok_or("bun is not installed (looked on the PATH, in ~/.bun/bin and Homebrew's): v0 runs ```ts with Bun")?;
     let dir = std::env::temp_dir().join(format!("cells-run-{}-{name}", std::process::id()));
@@ -123,11 +130,29 @@ fn bun(name: &str, code: &str, context: &str) -> Result<Vec<String>, String> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        // a group of its own, so stopping it stops what it started, which would hold its pipes
+        .process_group(0)
         .spawn()
         .map_err(|e| format!("bun: {e}"));
     let out = child.and_then(|mut child| {
-        child.stdin.take().expect("piped").write_all(context.as_bytes()).map_err(|e| e.to_string())?;
-        child.wait_with_output().map_err(|e| e.to_string())
+        let group = child.id() as libc::pid_t;
+        let (ended, ending) = channel::<()>();
+        let limit = std::thread::spawn(move || {
+            let over = ending.recv_timeout(SCRIPT_LIMIT) == Err(RecvTimeoutError::Timeout);
+            if over {
+                // SAFETY: a signal to a process group touches no memory of this one
+                unsafe { libc::kill(-group, libc::SIGKILL) };
+            }
+            over
+        });
+        // a script that ended before reading it says why itself
+        let _ = child.stdin.take().expect("piped").write_all(context.as_bytes());
+        let out = child.wait_with_output().map_err(|e| e.to_string());
+        drop(ended);
+        if limit.join().expect("the limit's thread") {
+            return Err(format!("the script did not end in {} minutes, and was stopped", SCRIPT_LIMIT.as_secs() / 60));
+        }
+        out
     });
     let _ = fs::remove_dir_all(&dir);
     let out = out?;
@@ -136,8 +161,11 @@ fn bun(name: &str, code: &str, context: &str) -> Result<Vec<String>, String> {
         tracing::info!(target: crate::trace::ENGINE, script = name, line, "the script said");
     }
     if !out.status.success() {
-        let why = words.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("the script failed").trim();
-        return Err(why.to_owned());
+        // Bun ends an uncaught error with its place and its own version: the error is the line
+        // naming one (`error: …`, `TypeError: …`), else the last the script said
+        let named = |l: &&str| l.split_once(": ").is_some_and(|(n, _)| n.ends_with("rror") && n.chars().all(|c| c.is_alphanumeric()));
+        let why = words.lines().rev().find(named).or_else(|| words.lines().rev().find(|l| !l.trim().is_empty()));
+        return Err(why.unwrap_or("the script failed").trim().to_owned());
     }
     Ok(String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.trim().is_empty()).map(str::to_owned).collect())
 }
