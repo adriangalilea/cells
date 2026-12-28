@@ -25,12 +25,16 @@
             /// Every file whose version changed, as the engine tells them, in batches.
             public let changes: AsyncStream<[URL]>
 
+            /// Who it was greeted as, and what a run's own connection greets as.
+            private let client: String
             private let handle: FileHandle
             private let telling: AsyncStream<[URL]>.Continuation
             /// One request answered at a time, so each answer is its request's.
             private let asking = NSLock()
-            private let answered = DispatchSemaphore(value: 0)
+            /// Guards `answer` and `closed`, signalled as either is set.
+            private let heard = NSCondition()
             private var answer: Result<[String: Any], DaemonError>?
+            private var closed = false
 
             /// The protocol's version, the engine's own (`wire::VERSION`).
             static let version = 4
@@ -55,6 +59,16 @@
 
             /// The running engine, greeted as `client` (`app`, `lsp`, `cli`: for its trace).
             public static func connect(client: String) throws(DaemonError) -> Daemon {
+                let (handle, lines, hello) = try greeted(as: client)
+                return Daemon(
+                    client: client, handle: handle, lines: lines,
+                    pid: Int32(hello["pid"] as! Int), hosted: hello["hosted"] as! Bool)
+            }
+
+            /// A connection the engine admitted, and its greeting; closed with its handle.
+            private static func greeted(as client: String) throws(DaemonError) -> (
+                handle: FileHandle, lines: Lines, hello: [String: Any]
+            ) {
                 let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
                 guard fd >= 0 else { throw .unreachable(String(cString: strerror(errno))) }
                 var address = sockaddr_un()
@@ -76,6 +90,10 @@
                     close(fd)
                     throw .unreachable("\(Self.socket.path): \(why)")
                 }
+                // a write to an engine that closed is an error, never a signal ending the client
+                var quiet: Int32 = 1
+                setsockopt(
+                    fd, SOL_SOCKET, SO_NOSIGPIPE, &quiet, socklen_t(MemoryLayout<Int32>.size))
                 let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
                 var lines = Lines(handle)
                 send(["say": "hello", "version": version, "client": client], to: handle)
@@ -84,9 +102,7 @@
                 }
                 switch hello["say"] as? String {
                 case "hello" where hello["version"] as? Int == version:
-                    return Daemon(
-                        handle: handle, lines: lines, pid: Int32(hello["pid"] as! Int),
-                        hosted: hello["hosted"] as! Bool)
+                    return (handle, lines, hello)
                 case "refused":
                     throw .refused(hello["why"] as? String ?? "refused")
                 default:
@@ -140,7 +156,10 @@
                 }
             }
 
-            private init(handle: FileHandle, lines: Lines, pid: Int32, hosted: Bool) {
+            private init(
+                client: String, handle: FileHandle, lines: Lines, pid: Int32, hosted: Bool
+            ) {
+                self.client = client
                 self.handle = handle
                 self.pid = pid
                 self.hosted = hosted
@@ -239,11 +258,22 @@
 
             /// The script `script` of `file` run now by the engine, as its person allowed it
             /// (a refusal says how to allow it): its run's number and what came of it, once its
-            /// rows have landed. Blocks for as long as the script runs.
+            /// rows have landed. Blocks for as long as the script runs, on a connection of its
+            /// own: the engine answers a connection's requests in order, and every other one
+            /// would wait for the script.
             public func run(file: URL, script: String) throws(DaemonError) -> (
                 run: Int, outcome: History.Entry.Outcome
             ) {
-                let answer = try ask(["say": "run", "file": file.path, "script": script])
+                var (handle, lines, _) = try Self.greeted(as: client)
+                Self.send(["say": "run", "file": file.path, "script": script], to: handle)
+                var answered: Result<[String: Any], DaemonError>?
+                while answered == nil {
+                    guard let said = lines.next() else {
+                        throw .unreachable("the engine closed")
+                    }
+                    answered = Self.answer(said)
+                }
+                let answer = try answered!.get()
                 precondition(
                     answer["say"] as? String == "ran", "the engine answered a run with \(answer)")
                 let outcome: History.Entry.Outcome =
@@ -289,10 +319,35 @@
                 asking.lock()
                 defer { asking.unlock() }
                 Self.send(request, to: handle)
-                answered.wait()
-                let answer = self.answer!
+                heard.lock()
+                defer { heard.unlock() }
+                while answer == nil && !closed { heard.wait() }
+                guard let answer else { throw .unreachable("the engine closed") }
                 self.answer = nil
                 return try answer.get()
+            }
+
+            /// `said` as the answer to a request; nil for a change told, which answers none.
+            private static func answer(_ said: [String: Any])
+                -> Result<[String: Any], DaemonError>?
+            {
+                switch said["say"] as? String {
+                case "changed":
+                    return nil
+                case "allowed", "history", "values", "version", "restored", "ran", "since",
+                    "applied":
+                    return .success(said)
+                case "refused":
+                    return .failure(.refused(said["why"] as? String ?? "refused"))
+                case "unreached":
+                    return .failure(
+                        .unreached(
+                            file: URL(filePath: said["file"] as! String),
+                            folder: Folder(rawValue: said["folder"] as! String)!))
+                default:
+                    assertionFailure("the engine said something this client does not read: \(said)")
+                    return nil
+                }
             }
 
             /// What the engine says, sorted: changes to `changes`, answers to whoever asked.
@@ -300,31 +355,21 @@
             private func hear(_ lines: Lines) {
                 var lines = lines
                 while let said = lines.next() {
-                    switch said["say"] as? String {
-                    case "changed":
-                        telling.yield((said["paths"] as? [String] ?? []).map { URL(filePath: $0) })
-                    case "allowed", "history", "values", "version", "restored", "ran",
-                        "since", "applied":
-                        answer = .success(said)
-                        answered.signal()
-                    case "refused":
-                        answer = .failure(.refused(said["why"] as? String ?? "refused"))
-                        answered.signal()
-                    case "unreached":
-                        answer = .failure(
-                            .unreached(
-                                file: URL(filePath: said["file"] as! String),
-                                folder: Folder(rawValue: said["folder"] as! String)!))
-                        answered.signal()
-                    default:
-                        assertionFailure(
-                            "the engine said something this client does not read: \(said)")
+                    if let answer = Self.answer(said) {
+                        heard.withLock {
+                            self.answer = answer
+                            heard.signal()
+                        }
+                    } else if let paths = said["paths"] as? [String] {
+                        telling.yield(paths.map { URL(filePath: $0) })
                     }
                 }
                 telling.finish()
-                // a request waiting when the engine closed is answered with that
-                answer = .failure(.unreachable("the engine closed"))
-                answered.signal()
+                // every request waiting, and any made from now on, is answered with that
+                heard.withLock {
+                    closed = true
+                    heard.broadcast()
+                }
             }
 
             private static func send(_ message: [String: Any], to handle: FileHandle) {
