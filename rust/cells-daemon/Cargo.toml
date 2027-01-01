@@ -13,6 +13,7 @@ rust-version.workspace = true
 crate-type = ["rlib", "staticlib"]
 
 [dependencies]
+adrian-log = { git = "https://github.com/adriangalilea/rust-utils", rev = "27b5d0569c810eadbdaf1848d669f6da1459cb29", default-features = false }
 cells = { package = "cells-engine", path = "../cells" }
 # the trace's local time (localtime_r), the one call std does not make
 libc = "0.2"

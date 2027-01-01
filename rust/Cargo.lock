@@ -9,6 +9,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
+name = "adrian-log"
+version = "0.1.0"
+source = "git+https://github.com/adriangalilea/rust-utils?rev=27b5d0569c810eadbdaf1848d669f6da1459cb29#27b5d0569c810eadbdaf1848d669f6da1459cb29"
+dependencies = [
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -204,6 +213,7 @@ dependencies = [
 name = "cells-daemon"
 version = "0.1.0"
 dependencies = [
+ "adrian-log",
  "cells-engine",
  "core-foundation",
  "jiff",

@@ -13,15 +13,14 @@
 //! write and every write not made, who joined and left. `debug` (`--verbose`, or the host's
 //! threshold) adds each file read again, what it found and how long it took.
 //!
-//! One other Rust program holds its own copy of this bridge to a C host; a third one that logs
-//! is where the copies become one crate beside the contract's other writers.
+//! Field capture is shared. The host owns the wire format and the CLI owns its rendering.
 
 use std::ffi::{CString, c_char};
 use std::fmt::Write as _;
 use std::io::Write as _;
 
+use adrian_log::Fields;
 use serde_json::{Map, Value, json};
-use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id};
 use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::Layer;
@@ -48,40 +47,6 @@ pub fn to_stderr(verbose: bool) {
 /// host's writer decides what it shows.
 pub fn to_host(sink: Sink) {
     let _ = tracing_subscriber::registry().with(Targets::new().with_target("cells", Level::TRACE)).with(Host(sink)).try_init();
-}
-
-/// A record's fields, the message apart.
-#[derive(Default)]
-struct Fields {
-    message: String,
-    rest: Map<String, Value>,
-}
-
-impl Visit for Fields {
-    fn record_str(&mut self, field: &Field, value: &str) {
-        match field.name() {
-            "message" => self.message = value.into(),
-            name => _ = self.rest.insert(name.into(), Value::from(value)),
-        }
-    }
-    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        match field.name() {
-            "message" => self.message = format!("{value:?}"),
-            name => _ = self.rest.insert(name.into(), Value::from(format!("{value:?}"))),
-        }
-    }
-    fn record_i64(&mut self, field: &Field, value: i64) {
-        self.rest.insert(field.name().into(), Value::from(value));
-    }
-    fn record_u64(&mut self, field: &Field, value: u64) {
-        self.rest.insert(field.name().into(), Value::from(value));
-    }
-    fn record_f64(&mut self, field: &Field, value: f64) {
-        self.rest.insert(field.name().into(), Value::from(value));
-    }
-    fn record_bool(&mut self, field: &Field, value: bool) {
-        self.rest.insert(field.name().into(), Value::from(value));
-    }
 }
 
 /// The scope a target names, under `cells`: `cells::engine` is `["engine"]`.
